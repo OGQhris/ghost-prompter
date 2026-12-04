@@ -74,6 +74,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
     private let fadeCheck = NSButton(checkboxWithTitle: "Fade text at top and bottom", target: nil, action: nil)
     private let countdownPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let hideCheck = NSButton(checkboxWithTitle: "Hide from screen recordings", target: nil, action: nil)
+    private let scrollModeControl = NSSegmentedControl(labels: ["Fixed speed", "Follow my voice"],
+                                                       trackingMode: .selectOne, target: nil, action: nil)
+    private let nudgePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private var voiceNote: NSTextField!
+    private var recorders: [HotKeyAction: ShortcutRecorder] = [:]
 
     init(prompter: PrompterController) {
         self.prompter = prompter
@@ -93,9 +98,22 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
         refreshControls()
         refreshStats()
 
+        refreshShortcuts()
+
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(settingsDidChange), name: .prompterSettingsChanged, object: nil)
         nc.addObserver(self, selector: #selector(scriptDidChange), name: .prompterScriptChanged, object: nil)
+        nc.addObserver(self, selector: #selector(refreshShortcuts), name: .prompterShortcutsChanged, object: nil)
+        nc.addObserver(self, selector: #selector(refreshShortcuts), name: .prompterHotKeysRegistered, object: nil)
+    }
+
+    // Never leave global shortcuts paused because a recorder was mid-recording.
+    func windowDidResignKey(_ notification: Notification) {
+        recorders.values.forEach { $0.stop() }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        recorders.values.forEach { $0.stop() }
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -155,12 +173,23 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
         let buttonRow = NSStackView(views: [placeButton, resetButton])
         buttonRow.spacing = 8
 
+        voiceNote = wrappingNote("Follow my voice listens through your mic and keeps the line you're reading on the reading line. It moves as fast as you talk, stops when you stop, and waits while you go off-script. Speech is recognized on your Mac.")
+
+        let resetShortcutsButton = pushButton("Reset Shortcuts", symbol: "arrow.counterclockwise") { [weak self] in
+            self?.settings.resetShortcuts()
+        }
+        let shortcutHint = wrappingNote("Click a shortcut, then press the new keys. Delete clears it, Esc cancels. F-keys and Page Up / Page Down work on their own, so a presentation clicker works too. Other keys need ⌃, ⌥ or ⌘. Hold a nudge shortcut to keep scrolling.")
+
         sideStack.addArrangedSubview(sectionTitle("Prompter"))
         sideStack.addArrangedSubview(buildSettingsGrid())
+        sideStack.addArrangedSubview(voiceNote)
         sideStack.addArrangedSubview(buttonRow)
         sideStack.setCustomSpacing(22, after: buttonRow)
         sideStack.addArrangedSubview(sectionTitle("Shortcuts (work in any app)"))
         sideStack.addArrangedSubview(buildShortcutsGrid())
+        sideStack.addArrangedSubview(shortcutHint)
+        sideStack.addArrangedSubview(resetShortcutsButton)
+        sideStack.setCustomSpacing(22, after: resetShortcutsButton)
         let tips = wrappingNote("""
         On the prompter: drag to move it, drag an edge or corner to resize it, scroll to move through the text, click to play or pause. Drop a file onto it to load it.
 
@@ -247,6 +276,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
             sideStack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -18),
             doc.bottomAnchor.constraint(equalTo: sideStack.bottomAnchor, constant: 18),
             tips.widthAnchor.constraint(equalTo: sideStack.widthAnchor),
+            voiceNote.widthAnchor.constraint(equalTo: sideStack.widthAnchor),
+            shortcutHint.widthAnchor.constraint(equalTo: sideStack.widthAnchor),
 
             topRow.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
             topRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
@@ -293,6 +324,18 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
             self?.settings.countdownSeconds = (c as? NSPopUpButton)?.selectedTag() ?? 0
         }
         bind(hideCheck) { [weak self] c in self?.settings.hiddenFromCapture = (c as? NSButton)?.state == .on }
+        bind(scrollModeControl) { [weak self] c in
+            self?.settings.followVoice = (c as? NSSegmentedControl)?.selectedSegment == 1
+        }
+        scrollModeControl.controlSize = .small
+        for lines in [1, 2, 3, 4, 6] {
+            nudgePopup.addItem(withTitle: lines == 1 ? "1 line" : "\(lines) lines")
+            nudgePopup.lastItem?.tag = lines
+        }
+        nudgePopup.controlSize = .small
+        bind(nudgePopup) { [weak self] c in
+            self?.settings.nudgeLines = (c as? NSPopUpButton)?.selectedTag() ?? 2
+        }
         hideCheck.toolTip = "Asks macOS to leave the prompter out of screenshots and recordings. Some recorders on recent macOS versions ignore this, so do a quick test recording first."
 
         for slider in [speedSlider, sizeSlider, spacingSlider, bgSlider, markerSlider] {
@@ -307,7 +350,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
 
         let empty = NSGridCell.emptyContentView
         let grid = NSGridView(views: [
+            [rowLabel("Scrolling"), scrollModeControl],
             [rowLabel("Speed"), sliderRow(speedSlider, speedValue)],
+            [rowLabel("Nudge by"), nudgePopup],
             [rowLabel("Text size"), sliderRow(sizeSlider, sizeValue)],
             [rowLabel("Font"), fontPopup],
             [rowLabel("Line spacing"), sliderRow(spacingSlider, spacingValue)],
@@ -329,27 +374,30 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
     }
 
     private func buildShortcutsGrid() -> NSGridView {
-        let rows: [(String, String)] = [
-            ("⌃⌥ Space", "Play / pause"),
-            ("⌃⌥ ↑  ↓", "Faster / slower"),
-            ("⌃⌥ ←  →", "Back / forward a few lines"),
-            ("⌃⌥ R", "Back to the top"),
-            ("⌃⌥ H", "Show / hide the prompter"),
-            ("⌃⌥ L", "Lock in place (clicks pass through)"),
-            ("⌃⌥ E", "Open this window"),
-        ]
-        let grid = NSGridView(views: rows.map { keys, action in
-            let k = NSTextField(labelWithString: keys)
-            k.font = .monospacedSystemFont(ofSize: 11.5, weight: .semibold)
-            let a = NSTextField(labelWithString: action)
-            a.font = .systemFont(ofSize: 12)
-            a.textColor = .secondaryLabelColor
-            return [k, a]
-        })
-        grid.rowSpacing = 5
+        let rows: [[NSView]] = HotKeyAction.allCases.map { action in
+            let title = NSTextField(labelWithString: action.title)
+            title.font = .systemFont(ofSize: 12)
+            let recorder = ShortcutRecorder()
+            recorder.onChange = { [weak self] shortcut in
+                self?.settings.setShortcut(shortcut, for: action)
+            }
+            recorders[action] = recorder
+            return [title, recorder]
+        }
+        let grid = NSGridView(views: rows)
+        grid.rowSpacing = 6
         grid.columnSpacing = 10
-        grid.column(at: 0).width = 76
+        grid.column(at: 0).width = 160
+        grid.rowAlignment = .none
+        for i in 0..<grid.numberOfRows { grid.row(at: i).yPlacement = .center }
         return grid
+    }
+
+    @objc private func refreshShortcuts() {
+        for (action, recorder) in recorders where !recorder.isRecording {
+            recorder.shortcut = settings.shortcut(for: action)
+            recorder.hasProblem = HotKeyCenter.shared.failures.contains(action.rawValue)
+        }
     }
 
     // MARK: Small builders
@@ -486,5 +534,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
         countdownPopup.selectItem(withTag: settings.countdownSeconds)
         hideCheck.state = settings.hiddenFromCapture ? .on : .off
         window?.sharingType = settings.hiddenFromCapture ? .none : .readOnly
+        scrollModeControl.selectedSegment = settings.followVoice ? 1 : 0
+        nudgePopup.selectItem(withTag: settings.nudgeLines)
+        speedSlider.isEnabled = !settings.followVoice
+        voiceNote?.isHidden = !settings.followVoice
     }
 }

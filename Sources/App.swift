@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var menuTargets: [ClosureTarget] = []
     private var pendingURL: URL?
+    private var registeredCount = 0
     private let settings = PrompterSettings.shared
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -20,6 +21,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         setupStatusItem()
+        ShortcutRecorder.recordingStateChanged = { [weak self] recording in
+            if recording {
+                HotKeyCenter.shared.unregisterAll()
+                self?.prompter.endNudge()
+            } else {
+                self?.registerHotKeys()
+            }
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(shortcutsChanged),
+                                               name: .prompterShortcutsChanged, object: nil)
         registerHotKeys()
         prompter.show()
         if let url = pendingURL {
@@ -67,26 +78,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Global shortcuts
 
+    @objc private func shortcutsChanged() { registerHotKeys() }
+
     private func registerHotKeys() {
-        let mods = controlKey | optionKey
         let center = HotKeyCenter.shared
-        var failed: [String] = []
-        func add(_ key: Int, _ name: String, _ action: @escaping () -> Void) {
-            if !center.register(keyCode: key, modifiers: mods, handler: action) { failed.append(name) }
+        center.unregisterAll()
+        prompter.endNudge()
+        var count = 0
+        for action in HotKeyAction.allCases {
+            guard let shortcut = settings.shortcut(for: action) else { continue }
+            let ok = center.register(name: action.rawValue, keyCode: shortcut.keyCode, modifiers: shortcut.modifiers,
+                                     onPress: { [weak self] in self?.perform(action, pressed: true) },
+                                     onRelease: { [weak self] in self?.perform(action, pressed: false) })
+            if ok { count += 1 }
         }
-        add(kVK_Space, "⌃⌥Space") { [weak self] in self?.prompter.togglePlay() }
-        add(kVK_UpArrow, "⌃⌥↑") { [weak self] in self?.prompter.changeSpeed(by: 10) }
-        add(kVK_DownArrow, "⌃⌥↓") { [weak self] in self?.prompter.changeSpeed(by: -10) }
-        add(kVK_LeftArrow, "⌃⌥←") { [weak self] in self?.prompter.jump(lines: -3) }
-        add(kVK_RightArrow, "⌃⌥→") { [weak self] in self?.prompter.jump(lines: 3) }
-        add(kVK_ANSI_R, "⌃⌥R") { [weak self] in self?.prompter.restart() }
-        add(kVK_ANSI_H, "⌃⌥H") { [weak self] in self?.prompter.toggleVisible() }
-        add(kVK_ANSI_L, "⌃⌥L") { [weak self] in self?.prompter.toggleLock() }
-        add(kVK_ANSI_E, "⌃⌥E") { [weak self] in self?.showEditor() }
-        if failed.isEmpty {
-            print("global shortcuts registered: 9 of 9")
-        } else {
-            NSLog("Ghost Prompter: another app already uses %@", failed.joined(separator: ", "))
+        registeredCount = count
+        if !center.failures.isEmpty {
+            NSLog("Ghost Prompter: shortcuts already in use elsewhere: %@", center.failures.sorted().joined(separator: ", "))
+        }
+        NotificationCenter.default.post(name: .prompterHotKeysRegistered, object: nil)
+    }
+
+    private func perform(_ action: HotKeyAction, pressed: Bool) {
+        guard let p = prompter else { return }
+        switch action {
+        case .nudgeBack:
+            if pressed { p.beginNudge(-1) } else { p.endNudge() }
+        case .nudgeForward:
+            if pressed { p.beginNudge(1) } else { p.endNudge() }
+        default:
+            guard pressed else { return }
+            switch action {
+            case .playPause: p.togglePlay()
+            case .toggleVoice: p.toggleFollowVoice()
+            case .faster: p.changeSpeed(by: 10)
+            case .slower: p.changeSpeed(by: -10)
+            case .restart: p.restart()
+            case .toggleVisible: p.toggleVisible()
+            case .toggleLock: p.toggleLock()
+            case .openEditor: showEditor()
+            case .nudgeBack, .nudgeForward: break
+            }
         }
     }
 
@@ -109,17 +141,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard menu === statusItem?.menu, let p = prompter else { return }
         menu.removeAllItems()
         menuTargets.removeAll()
-        let ctrlOpt: NSEvent.ModifierFlags = [.control, .option]
 
         let playing = p.isPlaying || p.isCountingDown
-        add(menu, playing ? "Pause" : "Play", key: " ", mods: ctrlOpt) { p.togglePlay() }
-        add(menu, "Back to the Top", key: "r", mods: ctrlOpt) { p.restart() }
-        add(menu, "Faster (\(Int(settings.wpm)) wpm now)", key: arrow(NSUpArrowFunctionKey), mods: ctrlOpt) { p.changeSpeed(by: 10) }
-        add(menu, "Slower", key: arrow(NSDownArrowFunctionKey), mods: ctrlOpt) { p.changeSpeed(by: -10) }
+        add(menu, playing ? "Pause" : "Play", .playPause) { p.togglePlay() }
+        add(menu, "Follow My Voice", .toggleVoice, state: settings.followVoice) { p.toggleFollowVoice() }
+        add(menu, "Nudge Up", .nudgeBack) { p.nudge(-1) }
+        add(menu, "Nudge Down", .nudgeForward) { p.nudge(1) }
+        add(menu, "Back to the Top", .restart) { p.restart() }
+        add(menu, "Faster (\(Int(settings.wpm)) wpm now)", .faster) { p.changeSpeed(by: 10) }
+        add(menu, "Slower", .slower) { p.changeSpeed(by: -10) }
         menu.addItem(.separator())
 
-        add(menu, p.isVisible ? "Hide Prompter" : "Show Prompter", key: "h", mods: ctrlOpt) { p.toggleVisible() }
-        add(menu, "Edit Script & Settings…", key: "e", mods: ctrlOpt) { [weak self] in self?.showEditor() }
+        add(menu, p.isVisible ? "Hide Prompter" : "Show Prompter", .toggleVisible) { p.toggleVisible() }
+        add(menu, "Script, Settings & Shortcuts…", .openEditor) { [weak self] in self?.showEditor() }
         add(menu, "Open Script File…") { [weak self] in self?.openScriptFile(nil) }
         menu.addItem(.separator())
 
@@ -137,27 +171,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         sizeItem.submenu = sizeMenu
         menu.addItem(sizeItem)
-        add(menu, p.isLocked ? "Unlock Prompter" : "Lock Prompter (clicks pass through)", key: "l", mods: ctrlOpt) {
-            p.toggleLock()
-        }
+        add(menu, p.isLocked ? "Unlock Prompter" : "Lock Prompter (clicks pass through)", .toggleLock) { p.toggleLock() }
         add(menu, "Try to Hide from Screen Recordings", state: settings.hiddenFromCapture) {
             p.toggleHiddenFromCapture()
         }
         menu.addItem(.separator())
-        add(menu, "Quit Ghost Prompter", key: "q", mods: [.command]) { NSApp.terminate(nil) }
+        let quit = add(menu, "Quit Ghost Prompter") { NSApp.terminate(nil) }
+        quit.keyEquivalent = "q"
+        quit.keyEquivalentModifierMask = [.command]
     }
 
-    private func arrow(_ key: Int) -> String {
-        String(Character(UnicodeScalar(UInt16(key))!))
-    }
-
+    /// Adds a menu item, showing the action's current shortcut next to it.
     @discardableResult
-    private func add(_ menu: NSMenu, _ title: String, key: String = "", mods: NSEvent.ModifierFlags = [],
+    private func add(_ menu: NSMenu, _ title: String, _ shortcutFor: HotKeyAction? = nil,
                      state: Bool? = nil, _ action: @escaping () -> Void) -> NSMenuItem {
         let target = ClosureTarget { _ in action() }
         menuTargets.append(target)
-        let item = NSMenuItem(title: title, action: #selector(ClosureTarget.fire(_:)), keyEquivalent: key)
-        item.keyEquivalentModifierMask = mods
+        let item = NSMenuItem(title: title, action: #selector(ClosureTarget.fire(_:)), keyEquivalent: "")
+        if let shortcutFor, let shortcut = settings.shortcut(for: shortcutFor), let key = shortcut.menuKeyEquivalent {
+            item.keyEquivalent = key
+            item.keyEquivalentModifierMask = shortcut.cocoaModifiers
+        }
         item.target = target
         if let state { item.state = state ? .on : .off }
         menu.addItem(item)
@@ -203,7 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.mainMenu = main
     }
 
-    // MARK: Self-check (renders the windows to PNG files, then quits)
+    // MARK: Self-check (renders the windows to PNG files, tests playback, then quits)
 
     private var snapshotDirectory: URL? {
         let args = CommandLine.arguments
@@ -221,7 +255,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let editorController = EditorWindowController(prompter: prompter)
         editorController.window?.setFrameAutosaveName("")
         editor = editorController
-        editorController.present()
+        // Show without taking keyboard focus, so typing meant for another app can't reach the check.
+        editorController.window?.orderFrontRegardless()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             self.render(self.prompter.root, to: dir.appendingPathComponent("prompter.png"))
@@ -237,37 +272,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for w in info where (w[kCGWindowOwnerPID as String] as? Int32) == getpid() {
                     print("window:", w[kCGWindowName as String] ?? "-",
                           "sharingState:", w[kCGWindowSharingState as String] ?? "?",
-                          "bounds:", w[kCGWindowBounds as String] ?? "?")
+                          "width:", (w[kCGWindowBounds as String] as? [String: Any])?["Width"] ?? "?")
                 }
-                self.runPlaybackCheck()
+                self.runChecks()
             }
         }
     }
 
-    /// Presses play, then reports whether the countdown ran and the text moved
-    /// at the expected speed. Also checks the global shortcuts registered.
-    private func runPlaybackCheck() {
+    /// Runs a list of (delay, step) pairs one after another.
+    private func sequence(_ steps: [(TimeInterval, () -> Void)], then done: @escaping () -> Void) {
+        guard let first = steps.first else { done(); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + first.0) {
+            first.1()
+            self.sequence(Array(steps.dropFirst()), then: done)
+        }
+    }
+
+    private func runChecks() {
         registerHotKeys()
+        print("global shortcuts registered: \(registeredCount) of \(HotKeyAction.allCases.count)",
+              HotKeyCenter.shared.failures.isEmpty ? "" : "(in use elsewhere: \(HotKeyCenter.shared.failures.sorted()))")
+        // Let go of them again: real key presses must not interfere with the timed checks below.
+        HotKeyCenter.shared.unregisterAll()
         let p = prompter!
         p.panel.setFrame(NSRect(x: 200, y: 400, width: 680, height: 240), display: true)
-        p.restart()
-        let countdown = Double(settings.countdownSeconds)
-        p.play()
-        print("countdown running:", p.isCountingDown, "for", countdown, "s")
-        let measureFrom = countdown + 0.5
-        DispatchQueue.main.asyncAfter(deadline: .now() + measureFrom) {
-            let start = p.textView.offset
-            print("after countdown → playing:", p.isPlaying, "offset:", String(format: "%.1f", start))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                let moved = p.textView.offset - start
-                let words = ScriptStyler.wordCount(self.settings.script)
-                let expected = CGFloat(self.settings.wpm) / 60 * p.textView.contentHeight / CGFloat(words) * 2
-                print(String(format: "moved %.1f px in 2 s (expected ≈ %.1f px)", moved, expected))
-                p.togglePlay()
-                print("after pause → playing:", p.isPlaying)
-                NSApp.terminate(nil)
-            }
+        let pitch = p.debugLinePitch
+        let nudgeDistance = CGFloat(settings.nudgeLines) * pitch
+        var mark: CGFloat = 0
+        var steps: [(TimeInterval, () -> Void)] = []
+
+        // 1. Fixed-speed scrolling (skips the countdown by starting mid-script).
+        //    Never start the real microphone from the self-check.
+        guard !settings.followVoice else {
+            print("self-check skipped: Follow my voice is on (it would start the microphone)")
+            NSApp.terminate(nil)
+            return
         }
+        var ticks = 0
+        steps.append((0.1, {
+            p.restart()
+            p.scrub(by: 200)
+            p.play()
+            mark = p.textView.offset
+            ticks = p.debugTicks
+        }))
+        steps.append((2.0, {
+            let words = ScriptStyler.wordCount(self.settings.script)
+            let expected = CGFloat(self.settings.wpm) / 60 * p.textView.contentHeight / CGFloat(max(words, 1)) * 2
+            print(String(format: "fixed speed: moved %.1f px in 2 s (expected ≈ %.1f), %d frames/s",
+                         p.textView.offset - mark, expected, (p.debugTicks - ticks) / 2))
+            mark = p.textView.offset
+            p.beginNudge(-1)
+            p.endNudge()
+        }))
+        // 2. Nudges, while it keeps scrolling.
+        steps.append((0.6, {
+            p.pause()
+            print(String(format: "nudge up while playing: moved %.1f px (one nudge = %.1f, plus a little scrolling)",
+                         p.textView.offset - mark, -nudgeDistance))
+            mark = p.textView.offset
+            p.nudge(1)
+        }))
+        steps.append((0.6, {
+            print(String(format: "nudge down: moved %.1f px (expected %.1f)", p.textView.offset - mark, nudgeDistance))
+            mark = p.textView.offset
+            p.beginNudge(1)
+        }))
+        steps.append((1.5, {
+            p.endNudge()
+            print(String(format: "hold nudge down 1.5 s: moved %.1f px (more than one nudge: %@)",
+                         p.textView.offset - mark, p.textView.offset - mark > nudgeDistance * 1.5 ? "yes" : "NO"))
+            mark = p.textView.offset
+        }))
+        steps.append((0.5, {
+            print(String(format: "after letting go: moved %.1f px (should be ~0)", p.textView.offset - mark))
+        }))
+
+        // 3. Follow my voice, simulated: read the script with a few misheard words and an ad-lib.
+        let scriptWords = p.debugScriptWords
+        var spoken: [String] = []
+        for (i, word) in scriptWords.prefix(60).enumerated() {
+            spoken.append(i % 9 == 4 ? "blorp" : word)            // a misheard word every so often
+            if i == 20 { spoken += ["um", "so", "yeah", "anyway"] } // an ad-lib
+        }
+        steps.append((0.2, {
+            p.restart()
+            p.debugStartVoiceSimulation()
+            print("voice: starting at \"\(p.textView.lineAtReadingLine().prefix(40))\"")
+        }))
+        var heard: [String] = []
+        for (i, word) in spoken.enumerated() {
+            steps.append((0.09, {
+                heard.append(word)
+                p.debugHear(Array(heard.suffix(12)))
+                if (i + 1) % 15 == 0 || i == spoken.count - 1 || i < 3 {
+                    let reading = p.textView.lineAtReadingLine()
+                    print("voice: said \"\(heard.suffix(3).joined(separator: " "))\" → reading line \"\(reading.prefix(48))\"  [\(p.debugVoiceState)]")
+                }
+            }))
+        }
+        steps.append((1.2, { mark = p.textView.offset }))
+        steps.append((1.5, {
+            print(String(format: "voice: 1.5 s of silence → moved %.1f px (should be 0)", p.textView.offset - mark))
+            p.pause()
+        }))
+        sequence(steps) { NSApp.terminate(nil) }
     }
 
     private func render(_ view: NSView, to url: URL) {

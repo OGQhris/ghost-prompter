@@ -3,6 +3,8 @@ import AppKit
 extension Notification.Name {
     static let prompterSettingsChanged = Notification.Name("GhostPrompter.settingsChanged")
     static let prompterScriptChanged = Notification.Name("GhostPrompter.scriptChanged")
+    static let prompterShortcutsChanged = Notification.Name("GhostPrompter.shortcutsChanged")
+    static let prompterHotKeysRegistered = Notification.Name("GhostPrompter.hotKeysRegistered")
 }
 
 enum FontStyle: String, CaseIterable {
@@ -29,7 +31,19 @@ final class PrompterSettings {
     static let opacityRange: ClosedRange<Double> = 0.1...1.0
     static let markerRange: ClosedRange<Double> = 0.1...0.8
 
-    private let defaults = UserDefaults.standard
+    /// The self-check (--snapshot) works on a throwaway copy of the preferences, so it
+    /// never changes the user's settings and never starts the microphone.
+    private let defaults: UserDefaults = {
+        let suite = "local.ghostprompter.selfcheck"
+        guard CommandLine.arguments.contains("--snapshot"), let copy = UserDefaults(suiteName: suite) else {
+            return .standard
+        }
+        copy.removePersistentDomain(forName: suite)
+        let saved = UserDefaults.standard.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "") ?? [:]
+        for (key, value) in saved { copy.set(value, forKey: key) }
+        copy.set(false, forKey: Key.followVoice)
+        return copy
+    }()
 
     private enum Key {
         static let script = "script"
@@ -45,9 +59,12 @@ final class PrompterSettings {
         static let fade = "fadeEdges"
         static let countdown = "countdownSeconds"
         static let hidden = "hiddenFromCapture"
+        static let followVoice = "followVoice"
+        static let nudgeLines = "nudgeLines"
+        static let shortcuts = "shortcuts"
 
-        static let resettable = [wpm, fontSize, fontStyle, lineSpacing, center, color,
-                                 opacity, marker, showMarker, fade, countdown, hidden]
+        static let resettable = [wpm, fontSize, fontStyle, lineSpacing, center, color, opacity,
+                                 marker, showMarker, fade, countdown, hidden, followVoice, nudgeLines]
     }
 
     // MARK: Script
@@ -126,6 +143,57 @@ final class PrompterSettings {
     var hiddenFromCapture: Bool {
         get { bool(Key.hidden, true) }
         set { store(newValue, Key.hidden) }
+    }
+
+    /// Scroll by listening to your voice instead of at a fixed speed.
+    var followVoice: Bool {
+        get { bool(Key.followVoice, false) }
+        set { store(newValue, Key.followVoice) }
+    }
+
+    /// How many lines one press of a nudge shortcut moves.
+    var nudgeLines: Int {
+        get { defaults.object(forKey: Key.nudgeLines) == nil ? 2 : defaults.integer(forKey: Key.nudgeLines) }
+        set { store(newValue.clamped(to: 1...8), Key.nudgeLines) }
+    }
+
+    // MARK: Shortcuts
+
+    private static let unassigned = Shortcut(keyCode: -1, modifiers: 0, keyLabel: "")
+
+    private var storedShortcuts: [String: Shortcut] {
+        get {
+            guard let data = defaults.data(forKey: Key.shortcuts),
+                  let map = try? JSONDecoder().decode([String: Shortcut].self, from: data) else { return [:] }
+            return map
+        }
+        set {
+            defaults.set(try? JSONEncoder().encode(newValue), forKey: Key.shortcuts)
+            NotificationCenter.default.post(name: .prompterShortcutsChanged, object: nil)
+        }
+    }
+
+    /// The shortcut for an action, or nil if the user cleared it.
+    func shortcut(for action: HotKeyAction) -> Shortcut? {
+        guard let stored = storedShortcuts[action.rawValue] else { return action.defaultShortcut }
+        return stored.keyCode < 0 ? nil : stored
+    }
+
+    /// Assigns a shortcut. Any other action using the same keys loses it.
+    func setShortcut(_ shortcut: Shortcut?, for action: HotKeyAction) {
+        var map = storedShortcuts
+        if let shortcut {
+            for other in HotKeyAction.allCases where other != action && self.shortcut(for: other) == shortcut {
+                map[other.rawValue] = Self.unassigned
+            }
+        }
+        map[action.rawValue] = shortcut ?? Self.unassigned
+        storedShortcuts = map
+    }
+
+    func resetShortcuts() {
+        defaults.removeObject(forKey: Key.shortcuts)
+        NotificationCenter.default.post(name: .prompterShortcutsChanged, object: nil)
     }
 
     /// Changes only when something that affects text layout changes.

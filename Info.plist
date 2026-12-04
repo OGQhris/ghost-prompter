@@ -30,6 +30,10 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Follow my voice listens to you read so the script can scroll at your pace and stop when you stop.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Follow my voice turns your speech into words on your Mac to find your place in the script.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
