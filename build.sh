@@ -2,6 +2,7 @@
 # Builds "Ghost Prompter.app" into ./build.
 #   ./build.sh            build only
 #   ./build.sh --install  build, then copy into /Applications (or ~/Applications)
+#   ./build.sh --release  build for Apple Silicon + Intel, then zip it into build/ for a GitHub release
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -27,7 +28,15 @@ fi
 echo "• Compiling"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-swiftc -swift-version 5 -O -target "$ARCH-apple-macos14.0" Sources/*.swift -o "$APP/Contents/MacOS/GhostPrompter"
+if [[ "${1:-}" == "--release" ]]; then
+  for a in arm64 x86_64; do
+    swiftc -swift-version 5 -O -target "$a-apple-macos14.0" Sources/*.swift -o "build/GhostPrompter-$a"
+  done
+  lipo -create build/GhostPrompter-arm64 build/GhostPrompter-x86_64 -output "$APP/Contents/MacOS/GhostPrompter"
+  rm build/GhostPrompter-arm64 build/GhostPrompter-x86_64
+else
+  swiftc -swift-version 5 -O -target "$ARCH-apple-macos14.0" Sources/*.swift -o "$APP/Contents/MacOS/GhostPrompter"
+fi
 cp Info.plist "$APP/Contents/Info.plist"
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 codesign --force --sign - "$APP" >/dev/null 2>&1
@@ -41,4 +50,12 @@ if [[ "${1:-}" == "--install" ]]; then
   rm -rf "$DEST/$APP_NAME.app"
   cp -R "$APP" "$DEST/"
   echo "✓ Installed to $DEST/$APP_NAME.app"
+fi
+
+if [[ "${1:-}" == "--release" ]]; then
+  VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Info.plist)"
+  ZIP="build/Ghost-Prompter-$VERSION.zip"
+  rm -f "$ZIP"
+  ditto -c -k --keepParent "$APP" "$ZIP"
+  echo "✓ Zipped $ZIP ($(lipo -archs "$APP/Contents/MacOS/GhostPrompter"))"
 fi

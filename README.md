@@ -2,12 +2,24 @@
 
 A floating teleprompter for macOS. It stays on top of every window (including full-screen apps) while you record with Loom, Screen Studio, or any other recorder, and you control it with keyboard shortcuts that work from any app.
 
-## Run it
+## Download
+
+1. Download **Ghost-Prompter-1.0.zip** from the [latest release](https://github.com/OGQhris/ghost-prompter/releases/latest).
+2. Double-click the zip to unzip it, then drag **Ghost Prompter** into your **Applications** folder.
+3. Open it. The first time, macOS says it can't verify the app, because it isn't signed with a paid Apple developer account. Click **Done** (not Move to Trash).
+4. Go to **System Settings ▸ Privacy & Security**, scroll down, and click **Open Anyway** next to the Ghost Prompter message. Confirm with your password. You only do this once.
+
+It needs macOS 14 (Sonoma) or newer and runs on Apple Silicon and Intel Macs. It opens in the menu bar (scroll icon at the top right), not the Dock.
+
+## Build it yourself
+
+You need Apple's command-line tools (`xcode-select --install`).
 
 ```bash
 ./build.sh                    # builds build/Ghost Prompter.app
 open "build/Ghost Prompter.app"
 ./build.sh --install          # optional: copies it into /Applications
+./build.sh --release          # Apple Silicon + Intel build, zipped for a GitHub release
 ```
 
 It lives in the menu bar (scroll icon), not the Dock. Launching it opens the prompter and the **Script & Settings** window.
